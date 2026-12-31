@@ -24,6 +24,7 @@ import time
 import uuid
 import sqlite3
 import hashlib
+import hmac
 import asyncio
 import urllib.parse
 import urllib.request
@@ -54,7 +55,7 @@ except Exception:
 APP_NAME = os.getenv("APP_NAME", "OuiCestFait")
 DB_PATH = os.getenv("DB_PATH", "ouicestfait.db")
 
-# Si vide => pas de contrôle. Si renseigné => header X-OCF-TOKEN obligatoire.
+# Sans configuration, les routes métier concernées sont indisponibles.
 OCF_TOKEN = os.getenv("OCF_TOKEN", "").strip()
 
 # Buffer (regroupe messages proches). 0 => immédiat (recommandé volume).
@@ -65,7 +66,7 @@ WHATSAPP_OWN_NUMBER = os.getenv("WHATSAPP_OWN_NUMBER", "").strip()
 
 # Debug (logs DB)
 DEBUG = os.getenv("DEBUG", "0") == "1"
-DEBUG_TOKEN = os.getenv("DEBUG_TOKEN", "").strip()  # protège endpoints debug/admin si souhaité
+DEBUG_TOKEN = os.getenv("DEBUG_TOKEN", "").strip()  # secret d'administration indépendant de DEBUG
 
 # IA (optionnelle) — extraction structurée (adresses, type, urgence) via LLM
 AI_ENABLE = os.getenv("AI_ENABLE", "0").strip() in ("1", "true", "True", "yes", "YES")
@@ -346,23 +347,32 @@ init_db()
 # Security / Debug / Logging
 # =========================
 
+def _require_secret(request: Request, header: str, configured: str) -> None:
+    # Un service sans secret reste consultable uniquement via /health.
+    if not configured:
+        raise HTTPException(status_code=503, detail="Accès non configuré")
+    values = request.headers.getlist(header)
+    if len(values) != 1 or not hmac.compare_digest(
+        values[0].encode("utf-8"), configured.encode("utf-8")
+    ):
+        raise HTTPException(status_code=401, detail="Accès refusé")
+
+
 def require_token(request: Request) -> None:
-    if not OCF_TOKEN:
-        return
-    token = request.headers.get("x-ocf-token", "")
-    if token != OCF_TOKEN:
-        raise HTTPException(status_code=401, detail="X-OCF-TOKEN invalid")
+    _require_secret(request, "x-ocf-token", OCF_TOKEN)
 
 
-def _debug_allowed(token: str) -> bool:
-    if not DEBUG_TOKEN:
-        return True
-    return token == DEBUG_TOKEN
+def _require_admin(request: Request) -> None:
+    if DEBUG_TOKEN and OCF_TOKEN and hmac.compare_digest(
+        OCF_TOKEN.encode("utf-8"), DEBUG_TOKEN.encode("utf-8")
+    ):
+        raise HTTPException(status_code=503, detail="Accès non configuré")
+    _require_secret(request, "x-ocf-admin-token", DEBUG_TOKEN)
 
 
 _SENSITIVE_LOG_KEYS = {
     "authorization", "token", "api_key", "apikey", "secret", "password",
-    "stripe_signature", "stripe-signature", "x-ocf-token", "debug_token",
+    "stripe_signature", "stripe-signature", "x-ocf-token", "x-ocf-admin-token", "debug_token",
     "openai_api_key", "webhook_secret",
 }
 
@@ -1573,9 +1583,10 @@ def health() -> Dict[str, Any]:
 
 
 @app.get("/admin/missions")
-def admin_missions(limit: int = 30, token: str = "") -> Dict[str, Any]:
-    if not _debug_allowed(token):
-        raise HTTPException(status_code=401, detail="bad token")
+def admin_missions(request: Request, limit: int = 30) -> Dict[str, Any]:
+    _require_admin(request)
+    if not 1 <= limit <= 100:
+        raise HTTPException(status_code=422, detail="Limite de 1 à 100")
     conn = _db()
     cur = conn.cursor()
     cur.execute("""
@@ -1590,9 +1601,10 @@ def admin_missions(limit: int = 30, token: str = "") -> Dict[str, Any]:
 
 
 @app.get("/debug/last")
-def debug_last(limit: int = 30, token: str = "") -> Dict[str, Any]:
-    if not _debug_allowed(token):
-        raise HTTPException(status_code=401, detail="bad token")
+def debug_last(request: Request, limit: int = 30) -> Dict[str, Any]:
+    _require_admin(request)
+    if not 1 <= limit <= 100:
+        raise HTTPException(status_code=422, detail="Limite de 1 à 100")
     conn = _db()
     cur = conn.cursor()
     cur.execute("SELECT id, kind, payload, created_at FROM audit_log ORDER BY id DESC LIMIT ?", (limit,))
@@ -1925,9 +1937,8 @@ async def mission_demande(request: Request) -> MissionOut:
 
 
 @app.post("/mission/{mission_id}/status")
-def set_status(mission_id: int, statut: str, token: str = "") -> Dict[str, Any]:
-    if not _debug_allowed(token):
-        raise HTTPException(status_code=401, detail="bad token")
+def set_status(request: Request, mission_id: int, statut: str) -> Dict[str, Any]:
+    _require_admin(request)
     if not statut:
         raise HTTPException(status_code=422, detail="statut manquant")
     update_mission_status(mission_id, statut)

@@ -24,7 +24,15 @@ Endpoints principaux du composant de secours :
 
 - `GET /health` — santé du backend
 - `POST /mission/demande` — création/analyse d'une mission
-- `POST /mission/validation` — validation d'une mission
+- `GET /admin/missions` et `GET /debug/last` — consultation administrative, limite de 1 à 100
+- `POST /mission/{mission_id}/status` — mise à jour administrative du statut
+
+En local, les demandes métier exigent l'en-tête `X-OCF-Token` (variable `OCF_TOKEN`).
+Les routes d'administration exigent `X-OCF-Admin-Token` (variable `DEBUG_TOKEN`), distinct du secret métier.
+L'ancien paramètre d'URL `token` n'est plus accepté comme authentification. Configurer les clients avant
+toute remise en service. Les routes concernées refusent les accès sans configuration (503) et les
+en-têtes d'authentification manquants, multiples ou incorrects (401). `/health` reste accessible ;
+son résultat ne prouve ni la disponibilité de WhatsApp ni le traitement des paiements.
 
 Les paramètres sensibles doivent être fournis par variables d'environnement. Ne jamais committer de clés, tokens ou secrets.
 
