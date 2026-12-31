@@ -7,6 +7,7 @@ import unittest
 from decimal import Decimal
 from pathlib import Path
 from unittest.mock import patch
+from fastapi import HTTPException, Request
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -31,6 +32,62 @@ class OuiCestFaitSafetyTests(unittest.TestCase):
         payload = self.main.health()
         self.assertEqual(payload["status"], "ok")
         self.assertEqual(payload["app"], "OuiCestFait")
+
+    def request(self, headers=(), query=b""):
+        return Request({"type": "http", "method": "POST", "path": "/",
+                        "query_string": query, "headers": list(headers)})
+
+    def test_missing_secret_blocks_all_private_endpoints(self):
+        req = self.request()
+        with patch.object(self.main, "OCF_TOKEN", ""), patch.object(self.main, "DEBUG_TOKEN", ""), \
+                patch.object(self.main, "update_mission_status") as write:
+            for fn, args in [(self.main.require_token, (req,)), (self.main.admin_missions, (req,)),
+                             (self.main.debug_last, (req,)), (self.main.set_status, (req, 1, "test"))]:
+                with self.subTest(fn=fn.__name__), self.assertRaises(HTTPException) as exc:
+                    fn(*args)
+                self.assertEqual(exc.exception.status_code, 503)
+            write.assert_not_called()
+            self.assertEqual(self.main.health()["status"], "ok")
+
+    def test_admin_requires_header_not_query_or_client_token(self):
+        with patch.object(self.main, "DEBUG_TOKEN", "test-admin"), \
+                patch.object(self.main, "update_mission_status") as write:
+            for req in [self.request(query=b"token=test-admin"),
+                        self.request([(b"x-ocf-token", b"test-admin")]),
+                        self.request([(b"x-ocf-admin-token", b"incorrect")]),
+                        self.request([(b"x-ocf-admin-token", b"test-admin")] * 2)]:
+                with self.assertRaises(HTTPException) as exc:
+                    self.main.set_status(req, 1, "test")
+                self.assertEqual(exc.exception.status_code, 401)
+            write.assert_not_called()
+            valid = self.request([(b"x-ocf-admin-token", b"test-admin")])
+            self.main.set_status(valid, 1, "test")
+            write.assert_called_once_with(1, "test")
+            self.assertEqual(self.main.admin_missions(valid)["count"], 0)
+            self.assertEqual(self.main.debug_last(valid)["count"], 0)
+            for invalid in (-1, 0, 101):
+                with self.assertRaises(HTTPException) as exc:
+                    self.main.debug_last(valid, invalid)
+                self.assertEqual(exc.exception.status_code, 422)
+
+    def test_client_header_required_and_distinct(self):
+        with patch.object(self.main, "OCF_TOKEN", "test-client"):
+            self.main.require_token(self.request([(b"x-ocf-token", b"test-client")]))
+            with self.assertRaises(HTTPException) as exc:
+                self.main.require_token(self.request([(b"x-ocf-admin-token", b"test-client")]))
+            self.assertEqual(exc.exception.status_code, 401)
+        self.assertEqual(self.main._redact_for_log({"X-OCF-Admin-Token": "test-admin"}),
+                         {"X-OCF-Admin-Token": "[REDACTED]"})
+
+    def test_shared_token_does_not_grant_administration(self):
+        req = self.request([(b"x-ocf-admin-token", b"test-shared")])
+        with patch.object(self.main, "OCF_TOKEN", "test-shared"), \
+                patch.object(self.main, "DEBUG_TOKEN", "test-shared"), \
+                patch.object(self.main, "update_mission_status") as write:
+            with self.assertRaises(HTTPException) as exc:
+                self.main.set_status(req, 1, "test")
+            self.assertEqual(exc.exception.status_code, 503)
+            write.assert_not_called()
 
     def test_final_province_defaults(self):
         self.assertEqual(self.main.PROV_EUR_PER_KM, Decimal("1.0"))
